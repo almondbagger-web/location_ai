@@ -10,7 +10,7 @@ import sqlite3
 import uuid
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -2165,6 +2165,8 @@ def history_block(messages: list[dict]) -> str:
         content = str(message.get("content") or "")
         if content.startswith("こんにちは! AIアシスタント"):
             continue
+        if message.get("html"):
+            content = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", content)).strip()
         who = "ユーザー" if message.get("role") == "user" else "YUMI-CHA"
         lines.append(f"{who}: {guard_speech(content)[:500]}")
     return "\n".join(lines)
@@ -2809,7 +2811,7 @@ def showable_name(name: str) -> bool:
     return True
 
 
-def bullet_lines(row: dict) -> list[str]:
+def place_entries(row: dict) -> list[dict]:
     places = expand_place_rows(row)
     if not places:
         name = mask_public(clean_facility_name(str(row.get("location_name") or "")))
@@ -2820,7 +2822,7 @@ def bullet_lines(row: dict) -> list[str]:
             "address": row.get("address") or "",
             "scene": row.get("scene") or row.get("scenes_category") or "",
         }]
-    lines = []
+    entries = []
     for place in places:
         name = mask_public(str(place.get("location_name") or ""))
         if not showable_name(name):
@@ -2828,23 +2830,220 @@ def bullet_lines(row: dict) -> list[str]:
         address = format_address(mask_public(str(place.get("address") or ""))) or "要確認"
         scene = abstract_scene(mask_public(str(place.get("scene") or place.get("scenes_category") or "")))
         scene = (scene or "汎用撮影").replace(" / ", "・")
-        lines.append(f"・{html.escape(name)}：{html.escape(address)}【{html.escape(scene)}】")
-    return lines
+        entries.append({"name": name, "address": address, "scene": scene})
+    return entries
+
+
+def bullet_lines(row: dict) -> list[str]:
+    return [
+        f"・{html.escape(item['name'])}：{html.escape(item['address'])}【{html.escape(item['scene'])}】"
+        for item in place_entries(row)
+    ]
+
+
+# ---- ロケ地カードの写真 ---------------------------------------------------
+# 優先順: 1) 自社ロケハン写真(static/loc_photos) 2) Google Street View(GOOGLE_MAPS_API_KEY 設定時)
+# 3) Wikipedia の代表画像(施設名が記事名と一致した時だけ) 4) シーン別の代替ビジュアル。
+# 画像が読めない時も、下に敷いた代替ビジュアルが見えるので空枠にならない。
+LOCAL_SPOT_PHOTOS = (
+    (re.compile(r"JSOL", re.I), "jsol.jpg"),
+    (re.compile(r"WeWork|ウィーワーク", re.I), "wework.jpg"),
+    (re.compile(r"クォーツギャラリー|QUARTZ\s*GALLERY", re.I), "quartz-gallery-shibuya.jpg"),
+    (re.compile(r"レガシード|Legaseed", re.I), "legaseed-shinagawa.jpg"),
+    (re.compile(r"新宿グランドタワー"), "sumitomo-shinjuku-grand-tower.jpg"),
+    (re.compile(r"北青山\s*(?:ワールド|WORLD)", re.I), "kitaaoyama-world.jpg"),
+)
+SPOT_THEME_LABELS = {
+    "school": "学校", "hospital": "病院", "shrine": "神社・寺", "nature": "公園・自然",
+    "transit": "駅・道路", "hotel": "ホテル・旅館", "studio": "スタジオ・ホール",
+    "office": "オフィス・ビル", "food": "店舗・飲食", "default": "ロケ候補",
+}
+SPOT_THEMES = (
+    ("school", "🏫", re.compile(r"学校|校舎|大学|学園|教室|廃校|体育館|校庭")),
+    ("hospital", "🏥", re.compile(r"病院|医院|クリニック|病棟|診療|医療")),
+    ("shrine", "⛩️", re.compile(r"神社|寺|神宮|稲荷|八幡|大社")),
+    ("nature", "🌳", re.compile(r"公園|庭園|河川|川原|河原|海岸|ビーチ|浜|山|森|林|牧場|畑|滝|湖|池|渓谷|緑地|植物園")),
+    ("transit", "🚉", re.compile(r"駅|空港|港|駐車場|道路|橋|トンネル|高速|線路|バス")),
+    ("hotel", "🏨", re.compile(r"ホテル|旅館|民宿|温泉|宿")),
+    ("studio", "🎬", re.compile(r"スタジオ|ホール|劇場|シアター|会館|公民館|ライブハウス|ギャラリー")),
+    ("office", "🏢", re.compile(r"オフィス|ビル|タワー|会議室|会社|本社|庁舎|役所|ロビー|工場|倉庫")),
+    ("food", "☕", re.compile(r"カフェ|喫茶|レストラン|食堂|居酒屋|酒場|バー|スナック|料亭|店|商店|市場|ショップ")),
+)
+WIKI_SKIP_RE = re.compile(r"\.svg|logo|ロゴ|emblem|seal|校章|flag|map|location|位置|地図|symbol|mark", re.I)
+
+
+def spot_theme(name: str, scene: str) -> tuple[str, str]:
+    blob = f"{name} {scene}"
+    for key, icon, pattern in SPOT_THEMES:
+        if pattern.search(blob):
+            return key, icon
+    return "default", "📍"
+
+
+def local_spot_photo(name: str) -> str:
+    for pattern, filename in LOCAL_SPOT_PHOTOS:
+        if pattern.search(name or "") and (BASE / "static" / "loc_photos" / filename).exists():
+            return f"app/static/loc_photos/{filename}"
+    return ""
+
+
+def maps_api_key() -> str:
+    key = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        return str(st.secrets.get("GOOGLE_MAPS_API_KEY", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def wiki_title_variants(name: str) -> list[str]:
+    raw = re.sub(r"\s+", " ", str(name or "")).strip()
+    out = []
+    for cand in (
+        raw,
+        re.sub(r"[（(][^）)]*[）)]", "", raw).strip(),
+    ):
+        if (
+            len(cand) >= 5 and cand not in out and not cand.startswith("第") and not re.search(r"[|#<>\[\]{}]", cand)
+            and not is_admin_name(re.sub(r"\s+", "", cand))
+        ):
+            out.append(cand)
+    return out
+
+
+@st.cache_data(ttl=60 * 60 * 24 * 7, show_spinner=False, max_entries=2000)
+def wiki_thumbs(titles: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+    found: dict[str, tuple[str, str]] = {}
+    try:
+        import requests
+    except Exception:
+        return found
+    for start in range(0, len(titles), 45):
+        chunk = list(titles[start:start + 45])
+        if not chunk:
+            continue
+        try:
+            response = requests.get(
+                "https://ja.wikipedia.org/w/api.php",
+                params={
+                    "action": "query", "format": "json", "formatversion": "2",
+                    "redirects": "1", "prop": "pageimages|pageprops",
+                    "piprop": "thumbnail|name", "pithumbsize": "640",
+                    "ppprop": "disambiguation", "titles": "|".join(chunk),
+                },
+                headers={"User-Agent": "YUMI-CHA/1.0 (https://yumi-cha.streamlit.app/)"},
+                timeout=3.5,
+            )
+            data = response.json().get("query") or {}
+        except Exception:
+            continue
+        normalized = {item.get("from"): item.get("to") for item in data.get("normalized") or []}
+        redirects = {item.get("from"): item.get("to") for item in data.get("redirects") or []}
+        pages = {page.get("title"): page for page in data.get("pages") or []}
+        for title in chunk:
+            target = normalized.get(title, title)
+            target = redirects.get(target, target)
+            page = pages.get(target) or {}
+            if not page or page.get("missing") or "disambiguation" in (page.get("pageprops") or {}):
+                continue
+            source = str((page.get("thumbnail") or {}).get("source") or "")
+            if source.startswith(("https://upload.wikimedia.org/", "https://thumb.wikimedia.org/")) and not WIKI_SKIP_RE.search(
+                str(page.get("pageimage") or "") + " " + source
+            ):
+                found[title] = (source, str(page.get("title") or target))
+    return found
+
+
+def spot_photo_sources(entries: list[dict]) -> list[tuple[str, str, str]]:
+    key = maps_api_key()
+    variants = {item["name"]: wiki_title_variants(item["name"]) for item in entries[:48]}
+    titles = tuple(sorted({title for values in variants.values() for title in values}))
+    wiki: dict[str, tuple[str, str]] = {}
+    if titles and not key:
+        try:
+            wiki = wiki_thumbs(titles)
+        except Exception:
+            wiki = {}
+    sources = []
+    for item in entries:
+        local = local_spot_photo(item["name"])
+        if local:
+            sources.append((local, "ロケハン写真", ""))
+            continue
+        if key:
+            place = f"{item['name']} {item['address'] if item['address'] != '要確認' else ''}".strip()
+            sources.append((
+                "https://maps.googleapis.com/maps/api/streetview?" + urlencode(
+                    {"size": "640x400", "location": place, "source": "outdoor",
+                     "return_error_code": "true", "key": key}
+                ),
+                "Street View", "",
+            ))
+            continue
+        hit = next((wiki[t] for t in variants.get(item["name"], []) if t in wiki), None)
+        sources.append((hit[0], "Wikipedia", "https://ja.wikipedia.org/wiki/" + quote(hit[1].replace(" ", "_"))) if hit else ("", "", ""))
+    return sources
+
+
+def spot_card_html(item: dict, photo: tuple[str, str, str], index: int) -> str:
+    name, address, scene = item["name"], item["address"], item["scene"]
+    theme, icon = spot_theme(name, scene)
+    query = f"{name} {address if address != '要確認' else ''}".strip()
+    maps_url = "https://www.google.com/maps/search/?" + urlencode({"api": "1", "query": query})
+    image_search = "https://www.google.com/search?" + urlencode({"tbm": "isch", "q": f"{name} 外観"})
+    src, credit, credit_url = photo
+    img = ""
+    if src:
+        loading = "eager" if index < 2 else "lazy"
+        img = (
+            f'<img class="spot-img" src="{html.escape(src, quote=True)}" alt="" '
+            f'loading="{loading}" decoding="async" referrerpolicy="no-referrer">'
+        )
+    tag_text = html.escape(credit or "イメージ")
+    if credit_url:
+        tag = (
+            f'<a class="spot-photo-tag" href="{html.escape(credit_url, quote=True)}" '
+            f'target="_blank" rel="noopener noreferrer">写真: {tag_text}</a>'
+        )
+    else:
+        tag = f'<span class="spot-photo-tag">{tag_text}</span>'
+    return (
+        '<article class="spot-card">'
+        f'<div class="spot-photo ph-{theme}">'
+        f'<div class="spot-ph" aria-hidden="true"><span class="spot-ph-icon">{icon}</span>'
+        f'<span class="spot-ph-name">{html.escape(scene if scene != "汎用撮影" else SPOT_THEME_LABELS.get(theme, "ロケ候補"))}</span></div>'
+        f'{img}{tag}</div>'
+        '<div class="spot-body">'
+        f'<div class="spot-title" role="heading" aria-level="3">{html.escape(name)}</div>'
+        f'<p class="spot-addr">{html.escape(address)}</p>'
+        f'<p class="spot-chips"><span class="spot-chip">{html.escape(scene)}</span></p>'
+        '<div class="spot-actions">'
+        f'<a class="spot-btn" href="{html.escape(maps_url, quote=True)}" target="_blank" rel="noopener noreferrer">地図を開く</a>'
+        f'<a class="spot-btn ghost" href="{html.escape(image_search, quote=True)}" target="_blank" rel="noopener noreferrer">写真を探す</a>'
+        '</div></div></article>'
+    )
+
+
+SPOT_PAGE_ROWS = 24
 
 
 def spot_cards_html(rows: list[dict]) -> str:
-    lines = []
+    entries = []
     seen = set()
     for row in rows:
-        for line in bullet_lines(row):
-            key = re.sub(r"\s+", "", re.sub(r"<[^>]+>", "", line))
+        for item in place_entries(row):
+            key = re.sub(r"\s+", "", f"・{item['name']}：{item['address']}【{item['scene']}】")
             if key in seen:
                 continue
             seen.add(key)
-            lines.append(f"<li>{line}</li>")
-    if not lines:
+            entries.append(item)
+    if not entries:
         return ""
-    return "<ul class='line-list'>" + "".join(lines) + "</ul>"
+    photos = spot_photo_sources(entries)
+    cards = [spot_card_html(item, photo, index) for index, (item, photo) in enumerate(zip(entries, photos))]
+    count = f"<p class='spot-count'>候補 {len(cards)}件</p>" if len(cards) > 1 else ""
+    return count + "<div class='spot-wrap'><div class='spot-grid'>" + "".join(cards) + "</div></div>"
 
 
 def drop_empty_claims(text: str) -> str:
@@ -3433,13 +3632,20 @@ def location_reply(user_text: str, messages: list[dict] | None = None) -> tuple[
         query = followup_query(user_text) if more else user_text
         exclude = shown_location_keys(more)
         rows = gather_location_rows(query, limit=0, exclude_keys=exclude) if str(query or "").strip() else []
-        listing = spot_cards_html(rows)
+        page = rows[:SPOT_PAGE_ROWS]
+        listing = spot_cards_html(page)
         if rows and listing:
             try:
                 st.session_state.last_match_count = len(rows)
             except Exception:
                 pass
-            remember_locations(rows, query, more)
+            remember_locations(page, query, more)
+            rest = len(rows) - len(page)
+            if rest > 0:
+                listing += (
+                    f"<p class='spot-more'>ほかにも {rest}件あります。"
+                    "「もっと見せて」と送ると続きを表示します。</p>"
+                )
             return with_map_promo(listing), True
         try:
             st.session_state.last_match_count = 0
@@ -5413,6 +5619,117 @@ def apply_theme():
         background: #0b1220;
         overflow: hidden;
     }
+    /* ---- ロケ地 写真カード (2026-11) ---- */
+    [data-testid="stMain"], [data-testid="stAppViewContainer"] { overflow-x: hidden; }
+    .bubble { overflow-wrap: anywhere; word-break: normal; }
+    .msg-ai > div { min-width: 0; }
+    .msg-ai > div:has(.cards-bubble) { flex: 1 1 auto; }
+    .spot-count { margin: 0 0 10px; color: #475569; font-size: 0.86rem; font-weight: 700; letter-spacing: 0.04em; }
+    .spot-wrap { container-type: inline-size; width: 100%; }
+    .spot-grid {
+        display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); gap: 14px;
+        margin: 0; padding: 0;
+    }
+    .spot-more {
+        margin: 12px 0 0; padding: 12px 14px; border-radius: 12px;
+        background: #ffffff; border: 1px dashed #cbd5e1; color: #334155;
+        font-size: 0.9rem; font-weight: 700; line-height: 1.6;
+    }
+    .spot-card {
+        display: flex; flex-direction: column; min-width: 0; margin: 0;
+        background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden;
+        box-shadow: 0 10px 26px rgba(15, 23, 42, 0.07);
+    }
+    .spot-photo {
+        position: relative; width: 100%; aspect-ratio: 16 / 10; overflow: hidden;
+        background: linear-gradient(135deg, #7f1d1d, #c4161c 55%, #fb7185);
+    }
+    .spot-photo.ph-school { background: linear-gradient(135deg, #1e3a8a, #2563eb 60%, #60a5fa); }
+    .spot-photo.ph-hospital { background: linear-gradient(135deg, #134e4a, #0d9488 60%, #5eead4); }
+    .spot-photo.ph-shrine { background: linear-gradient(135deg, #7c2d12, #c2410c 60%, #fdba74); }
+    .spot-photo.ph-nature { background: linear-gradient(135deg, #14532d, #16a34a 60%, #86efac); }
+    .spot-photo.ph-transit { background: linear-gradient(135deg, #312e81, #4f46e5 60%, #a5b4fc); }
+    .spot-photo.ph-hotel { background: linear-gradient(135deg, #581c87, #9333ea 60%, #d8b4fe); }
+    .spot-photo.ph-studio { background: linear-gradient(135deg, #0f172a, #334155 60%, #94a3b8); }
+    .spot-photo.ph-food { background: linear-gradient(135deg, #78350f, #d97706 60%, #fcd34d); }
+    .spot-photo.ph-office { background: linear-gradient(135deg, #1e293b, #475569 60%, #cbd5e1); }
+    .spot-ph {
+        position: absolute; inset: 0; display: flex; flex-direction: column;
+        align-items: center; justify-content: center; gap: 6px; padding: 12px;
+        color: #ffffff; text-align: center;
+        background: radial-gradient(120% 90% at 100% 0%, rgba(255,255,255,0.22), transparent 55%);
+    }
+    .spot-ph-icon { font-size: 42px; line-height: 1; filter: drop-shadow(0 4px 10px rgba(0,0,0,0.25)); }
+    .spot-ph-name {
+        font-size: 12px; font-weight: 700; line-height: 1.4; opacity: 0.95; max-width: 100%;
+        display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .spot-img {
+        position: absolute !important; inset: 0; width: 100% !important; height: 100% !important;
+        max-width: none !important; max-height: none !important; display: block; margin: 0 !important;
+        object-fit: cover !important; object-position: center; color: transparent; font-size: 0; border: 0;
+    }
+    a.spot-photo-tag { text-decoration: none !important; color: #ffffff !important; }
+    .spot-photo-tag {
+        position: absolute; left: 8px; bottom: 8px; z-index: 2;
+        background: rgba(15, 23, 42, 0.72); color: #ffffff; font-size: 11px; font-weight: 700;
+        line-height: 1.5; padding: 1px 8px; border-radius: 999px; letter-spacing: 0.04em;
+    }
+    .spot-body { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px 14px; flex: 1 1 auto; min-width: 0; }
+    .spot-title {
+        margin: 0; color: #0f172a; font-size: 1.06rem; font-weight: 800; line-height: 1.4;
+        overflow-wrap: anywhere;
+    }
+    .spot-addr { margin: 0; color: #475569; font-size: 0.9rem; line-height: 1.5; overflow-wrap: anywhere; }
+    .spot-addr::before { content: "📍 "; }
+    .spot-chips { margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+    .spot-chip {
+        display: inline-block; max-width: 100%; padding: 2px 10px; border-radius: 999px;
+        background: #fef2f2; color: #9f1239; border: 1px solid #fecdd3;
+        font-size: 0.78rem; font-weight: 700; line-height: 1.6; overflow-wrap: anywhere;
+    }
+    .spot-actions { display: flex; gap: 8px; margin-top: auto; padding-top: 6px; }
+    a.spot-btn {
+        flex: 1 1 0; min-width: 0; min-height: 44px; box-sizing: border-box;
+        display: inline-flex; align-items: center; justify-content: center;
+        padding: 0 10px; border-radius: 12px; white-space: nowrap;
+        background: #c4161c; color: #ffffff !important; border: 1px solid #c4161c;
+        font-size: 0.88rem; font-weight: 700; text-decoration: none !important;
+    }
+    a.spot-btn:hover { background: #a51217; border-color: #a51217; }
+    a.spot-btn.ghost { background: #ffffff; color: #0f172a !important; border-color: #cbd5e1; }
+    a.spot-btn.ghost:hover { border-color: #c4161c; color: #c4161c !important; }
+    a.spot-btn:focus-visible { outline: 3px solid rgba(239, 68, 68, 0.45); outline-offset: 2px; }
+    .stApp .st-key-suggest button { min-height: 44px !important; }
+    .stApp .st-key-composer [data-testid="stFormSubmitButton"] button { height: 44px !important; min-height: 44px !important; }
+    .stApp a.share-btn, .stApp .desk-actions a { min-height: 44px; box-sizing: border-box; }
+    @media (max-width: 900px) {
+        .msg-ai, .msg-user { max-width: 100%; }
+        .msg-ai .bubble { max-width: 100%; }
+    }
+    @media (max-width: 560px) {
+        .ava { width: 36px !important; height: 36px !important; }
+        .msg-ai { gap: 8px; }
+        .msg-user .bubble { max-width: 88%; }
+        .msg-ai:has(.cards-bubble) .ava { display: none; }
+    }
+    @container (max-width: 540px) {
+        .spot-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+        .spot-card {
+            display: grid; grid-template-columns: minmax(0, 40%) minmax(0, 1fr);
+            column-gap: 12px; padding: 10px; align-items: start;
+        }
+        .spot-photo { grid-column: 1; grid-row: 1 / span 3; aspect-ratio: 1 / 1; border-radius: 12px; }
+        .spot-body { display: contents; }
+        .spot-title, .spot-addr, .spot-chips { grid-column: 2; }
+        .spot-title { font-size: 1rem; }
+        .spot-addr { margin-top: 4px; font-size: 0.86rem; }
+        .spot-chips { margin-top: 6px; }
+        .spot-actions { grid-column: 1 / -1; margin-top: 10px; padding-top: 0; }
+        .spot-ph-icon { font-size: 32px; }
+        .spot-ph-name { font-size: 11px; }
+    }
+    .stApp .st-key-image_pop button, .stApp .st-key-composer [data-testid="stPopoverButton"] { width: 44px !important; height: 44px !important; min-height: 44px !important; }
     [data-testid="stChatInput"] { display: none; }
     @media (max-width: 768px) {
         .block-container { padding-left: 12px !important; padding-right: 12px !important; padding-bottom: 210px !important; }
@@ -5518,12 +5835,27 @@ def apply_theme():
     st.markdown(css.replace("%%BG%%", background), unsafe_allow_html=True)
 
 
+URL_ATTR_RE = re.compile(r'(\s(?:src|href)=")((?:https://|app/static/)[^"]*)(")')
+
+
+def redact_html(body: str) -> str:
+    held: list[str] = []
+
+    def hold(match: re.Match) -> str:
+        held.append(match.group(2))
+        return f"{match.group(1)}\u0000U{len(held) - 1}\u0000{match.group(3)}"
+
+    raw = URL_ATTR_RE.sub(hold, str(body or ""))
+    raw = redact_private(raw)
+    return re.sub(r"\u0000U(\d+)\u0000", lambda m: held[int(m.group(1))], raw)
+
+
 def render_messages(messages: list[dict], avatar_b64: str):
     avatar = f"data:image/png;base64,{avatar_b64}" if avatar_b64 else ""
     blocks = []
     for message in messages:
         if message.get("html"):
-            body = redact_private(message["content"])
+            body = redact_html(message["content"])
             bubble_class = "bubble cards-bubble"
         else:
             body = rich_text(message["content"])
@@ -6861,7 +7193,7 @@ def render_overview():
 
 
 def main():
-    st.set_page_config(page_title="YUMI-CHA", page_icon=str(AVATAR_PATH), layout="wide", initial_sidebar_state="expanded")
+    st.set_page_config(page_title="YUMI-CHA", page_icon=str(AVATAR_PATH), layout="wide", initial_sidebar_state="auto")
     init_system_tables()
     apply_theme()
     api_key = gemini_api_key()
