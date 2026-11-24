@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import unicodedata
+import hashlib
 import html
 import io
 import json
@@ -2887,6 +2889,92 @@ def local_spot_photo(name: str) -> str:
     return ""
 
 
+# ---- NAS ロケハン写真(scripts/sync_nas_photos.py が生成) -------------------------
+# 公開マニフェストには施設名を平文で置かず、正規化した名前のハッシュで引く。
+# 人物が写った写真は同期時に Apple Vision + YOLO で除外済み。
+NAS_PHOTO_DIR = BASE / "static" / "loc_photos" / "nas"
+NAS_PUNCT_RE = re.compile(r"[\s\u3000・･,、。.．()（）\[\]［］「」『』【】<>〈〉《》\-‐－―~〜～_/／＠@!！?？'\"’”&＆#＃:：;；+＋*＊]+")
+NAS_CORP_RE = re.compile(r"株式会社|有限会社|合同会社|一般社団法人|公益財団法人|一般財団法人|\(株\)|（株）|㈱|㈲")
+NAS_PREF_RE = re.compile(r"^(?:東京都|北海道|(?:京都|大阪)府|.{2,3}県)")
+
+
+def nas_norm(text: str) -> str:
+    s = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return NAS_PUNCT_RE.sub("", NAS_CORP_RE.sub("", s))
+
+
+def nas_photo_keys(name: str) -> list[str]:
+    raw = unicodedata.normalize("NFKC", str(name or ""))
+    variants = [raw, re.sub(r"[(（][^)）]*[)）]", "", raw),
+                re.sub(r"^(?:東京都|北海道|(?:京都|大阪)府|.{2,3}県)?(?:[一-龥]{1,6}[市区町村]){1,2}[の\s]+", "", raw)]
+    out = []
+    for v in variants:
+        n = nas_norm(v)
+        if len(n) >= 2:
+            h = hashlib.sha1(("yumicha:" + n).encode("utf-8")).hexdigest()[:16]
+            if h not in out:
+                out.append(h)
+    return out
+
+
+@st.cache_data(ttl=60 * 60, show_spinner=False)
+def nas_photo_index(mtime: float) -> dict:
+    index: dict = {}
+    try:
+        data = json.loads((NAS_PHOTO_DIR / "manifest.json").read_text(encoding="utf-8"))
+    except Exception:
+        return index
+    for loc in data.get("locations") or []:
+        photos = [p for p in loc.get("photos") or [] if str(p).startswith("app/static/loc_photos/nas/")
+                  and (BASE / str(p)[4:]).exists()]
+        if not photos:
+            continue
+        for key in loc.get("keys") or []:
+            index.setdefault(key, []).append((str(loc.get("city") or ""), photos))
+    return index
+
+
+def nas_spot_photos(name: str, address: str) -> list[str]:
+    try:
+        mtime = (NAS_PHOTO_DIR / "manifest.json").stat().st_mtime
+    except OSError:
+        return []
+    index = nas_photo_index(mtime)
+    if not index:
+        return []
+    addr = unicodedata.normalize("NFKC", str(address or "")).replace(" ", "")
+    for key in nas_photo_keys(name):
+        cands = index.get(key) or []
+        hits = []
+        for city, photos in cands:
+            local = NAS_PREF_RE.sub("", city)
+            if not city or (addr and addr != "要確認" and local and local in addr):
+                hits.append(photos)
+            elif addr in ("", "要確認") and len(cands) == 1:
+                hits.append(photos)
+        if len(hits) == 1:
+            return hits[0]
+    return []
+
+
+@st.cache_data(ttl=60 * 60, show_spinner=False)
+def wiki_photo_allowlist(mtime: float) -> frozenset:
+    try:
+        data = json.loads((BASE / "wiki_photo_allowlist.json").read_text(encoding="utf-8"))
+        return frozenset(data.get("allow") or [])
+    except Exception:
+        return frozenset()
+
+
+def wiki_photo_ok(src: str) -> bool:
+    """人物チェック済み(scripts/scan_wiki_photos.py)で人が写っていない画像だけ表示する。"""
+    try:
+        mtime = (BASE / "wiki_photo_allowlist.json").stat().st_mtime
+    except OSError:
+        return False
+    return src in wiki_photo_allowlist(mtime)
+
+
 def maps_api_key() -> str:
     key = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
     if key:
@@ -2967,9 +3055,13 @@ def spot_photo_sources(entries: list[dict]) -> list[tuple[str, str, str]]:
             wiki = {}
     sources = []
     for item in entries:
+        nas_photos = nas_spot_photos(item["name"], item["address"])
+        if nas_photos:
+            sources.append((nas_photos[0], "ロケハン写真", "", nas_photos[1:]))
+            continue
         local = local_spot_photo(item["name"])
         if local:
-            sources.append((local, "ロケハン写真", ""))
+            sources.append((local, "ロケハン写真", "", []))
             continue
         if key:
             place = f"{item['name']} {item['address'] if item['address'] != '要確認' else ''}".strip()
@@ -2978,28 +3070,42 @@ def spot_photo_sources(entries: list[dict]) -> list[tuple[str, str, str]]:
                     {"size": "640x400", "location": place, "source": "outdoor",
                      "return_error_code": "true", "key": key}
                 ),
-                "Street View", "",
+                "Street View", "", [],
             ))
             continue
-        hit = next((wiki[t] for t in variants.get(item["name"], []) if t in wiki), None)
-        sources.append((hit[0], "Wikipedia", "https://ja.wikipedia.org/wiki/" + quote(hit[1].replace(" ", "_"))) if hit else ("", "", ""))
+        hit = next((wiki[t] for t in variants.get(item["name"], []) if t in wiki and wiki_photo_ok(wiki[t][0])), None)
+        sources.append((hit[0], "Wikipedia", "https://ja.wikipedia.org/wiki/" + quote(hit[1].replace(" ", "_")), [])
+                       if hit else ("", "", "", []))
     return sources
 
 
-def spot_card_html(item: dict, photo: tuple[str, str, str], index: int) -> str:
+def spot_card_html(item: dict, photo: tuple, index: int) -> str:
     name, address, scene = item["name"], item["address"], item["scene"]
     theme, icon = spot_theme(name, scene)
     query = f"{name} {address if address != '要確認' else ''}".strip()
     maps_url = "https://www.google.com/maps/search/?" + urlencode({"api": "1", "query": query})
     image_search = "https://www.google.com/search?" + urlencode({"tbm": "isch", "q": f"{name} 外観"})
-    src, credit, credit_url = photo
+    src, credit, credit_url = photo[:3]
+    extras = list(photo[3]) if len(photo) > 3 and photo[3] else []
     img = ""
     if src:
         loading = "eager" if index < 2 else "lazy"
         img = (
-            f'<img class="spot-img" src="{html.escape(src, quote=True)}" alt="" '
+            f'<img class="spot-img" src="{html.escape(src, quote=True)}" alt="{html.escape(name, quote=True)}の写真" '
             f'loading="{loading}" decoding="async" referrerpolicy="no-referrer">'
         )
+        if extras:
+            slides = "".join(
+                f'<img src="{html.escape(p, quote=True)}" alt="{html.escape(name, quote=True)}の写真{i + 2}" '
+                f'loading="lazy" decoding="async">'
+                for i, p in enumerate(extras[:4])
+            )
+            img = (
+                f'<div class="spot-strip" tabindex="0" aria-label="{html.escape(name, quote=True)}の写真 {len(extras[:4]) + 1}枚(横にスワイプ)">'
+                f'<img src="{html.escape(src, quote=True)}" alt="{html.escape(name, quote=True)}の写真" '
+                f'loading="{loading}" decoding="async">{slides}</div>'
+                f'<span class="spot-photo-count">📷 {len(extras[:4]) + 1}枚 ⇆</span>'
+            )
     tag_text = html.escape(credit or "イメージ")
     if credit_url:
         tag = (
@@ -5668,6 +5774,22 @@ def apply_theme():
         position: absolute !important; inset: 0; width: 100% !important; height: 100% !important;
         max-width: none !important; max-height: none !important; display: block; margin: 0 !important;
         object-fit: cover !important; object-position: center; color: transparent; font-size: 0; border: 0;
+    }
+    .spot-strip {
+        position: absolute; inset: 0; display: flex; overflow-x: auto; overflow-y: hidden;
+        scroll-snap-type: x mandatory; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+        overscroll-behavior-x: contain;
+    }
+    .spot-strip::-webkit-scrollbar { display: none; }
+    .spot-strip img {
+        flex: 0 0 100%; width: 100% !important; height: 100% !important; max-width: none !important;
+        margin: 0 !important; object-fit: cover !important; scroll-snap-align: start; display: block;
+    }
+    .spot-strip:focus-visible { outline: 3px solid rgba(239, 68, 68, 0.6); outline-offset: -3px; }
+    .spot-photo-count {
+        position: absolute; right: 8px; top: 8px; z-index: 2; pointer-events: none;
+        background: rgba(15, 23, 42, 0.72); color: #ffffff; font-size: 11px; font-weight: 700;
+        line-height: 1.5; padding: 1px 8px; border-radius: 999px;
     }
     a.spot-photo-tag { text-decoration: none !important; color: #ffffff !important; }
     .spot-photo-tag {
