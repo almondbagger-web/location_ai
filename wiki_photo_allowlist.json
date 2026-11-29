@@ -1,6 +1,6 @@
 {
 "version": 1,
-"updated": "2026-11-24T08:52:55+0900",
+"updated": "2026-11-29T21:39:32+0900",
 "detector": "Apple Vision + YOLO11m",
 "allow": [
 "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/00/Brooklyn_Bridge_Manhattan.jpg/960px-Brooklyn_Bridge_Manhattan.jpg?utm_source=ja.wikipedia.org&utm_campaign=api&utm_content=thumbnail",
