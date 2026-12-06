@@ -1,6 +1,6 @@
 {
  "version": 1,
- "updated": "2026-11-29T21:39:24+0900",
+ "updated": "2026-12-06T21:41:52+0900",
  "locations": [
   {
    "id": "000c8de8586e",
@@ -2958,6 +2958,16 @@
    "city": ""
   },
   {
+   "id": "2c40f9d19aa6",
+   "photos": [
+    "app/static/loc_photos/nas/2c40f9d19aa6/1.webp"
+   ],
+   "keys": [
+    "90c3007c6c386cdf"
+   ],
+   "city": ""
+  },
+  {
    "id": "2c54bbb6769b",
    "photos": [
     "app/static/loc_photos/nas/2c54bbb6769b/1.webp"
@@ -5512,6 +5522,16 @@
    "city": ""
   },
   {
+   "id": "585cfb4f80a1",
+   "photos": [
+    "app/static/loc_photos/nas/585cfb4f80a1/1.webp"
+   ],
+   "keys": [
+    "ffd66ae2f1901da1"
+   ],
+   "city": ""
+  },
+  {
    "id": "589fa2d650dd",
    "photos": [
     "app/static/loc_photos/nas/589fa2d650dd/1.webp"
@@ -6033,6 +6053,16 @@
     "d7cd2ef9571c6513"
    ],
    "city": ""
+  },
+  {
+   "id": "60aadc18d916",
+   "photos": [
+    "app/static/loc_photos/nas/60aadc18d916/1.webp"
+   ],
+   "keys": [
+    "13831bc53221977b"
+   ],
+   "city": "東京都北区"
   },
   {
    "id": "60e1fd82144f",
